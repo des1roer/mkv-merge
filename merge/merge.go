@@ -15,6 +15,7 @@ import (
 	"time"
 )
 
+// -------------------- Логирование --------------------
 var logFile *os.File
 var logMu sync.Mutex
 
@@ -40,6 +41,7 @@ func lprintf(format string, a ...any) {
 	lprint(s)
 }
 
+// -------------------- Вспомогательные утилиты --------------------
 func naturalLess(a, b string) bool {
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
@@ -90,6 +92,29 @@ func createProgressBar(percent int, width int) string {
 	return fmt.Sprintf("[%s] %3d%%", bar, percent)
 }
 
+// -------------------- Извлечение номера эпизода --------------------
+func parseEpisodeNumber(filename string) int {
+	base := strings.TrimSuffix(filename, filepath.Ext(filename))
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bep(?:isode)?[\s_.\-]*(\d+)`),
+		regexp.MustCompile(`(?i)\bS\d+E(\d+)`),
+		regexp.MustCompile(`(?i)\bсерия[\s_.\-]*(\d+)`),
+		regexp.MustCompile(`[-–]\s*(\d+)\s*\[`),
+		regexp.MustCompile(`\b(\d{2})\b`),
+	}
+	for _, re := range patterns {
+		match := re.FindStringSubmatch(base)
+		if len(match) > 1 {
+			num, _ := strconv.Atoi(match[1])
+			if num > 0 && num < 100 {
+				return num
+			}
+		}
+	}
+	return 0
+}
+
+// -------------------- Получение длительности видео --------------------
 func getDuration(filePath string) float64 {
 	cmd := exec.Command("ffprobe", "-v", "error",
 		"-show_entries", "format=duration",
@@ -105,41 +130,53 @@ func getDuration(filePath string) float64 {
 	return dur
 }
 
-func main() {
-	dir := "."
+// -------------------- Структуры данных --------------------
+type VideoInfo struct {
+	FileName string
+	Episode  int
+}
+type AudioInfo struct {
+	FileName string
+	Episode  int
+}
+
+type Task struct {
+	VideoFile   string
+	AudioFile   string
+	DisplayName string // для отображения в прогрессе
+	Episode     int    // не обязателен, но полезен
+	OutputExt   string // расширение выходного файла (берётся из видео)
+}
+
+// -------------------- Функции для работы с директорией --------------------
+func getWorkingDirectory() string {
 	if len(os.Args) > 1 {
-		dir = os.Args[1]
-	} else {
-		exePath, err := os.Executable()
-		if err != nil {
-			lprintf("Ошибка получения пути к exe: %v\n", err)
-			os.Exit(1)
-		}
-		dir = filepath.Dir(exePath)
+		return os.Args[1]
 	}
-
-	setupLog(dir)
-	if logFile != nil {
-		defer logFile.Close()
+	exePath, err := os.Executable()
+	if err != nil {
+		lprintf("Ошибка получения пути к exe: %v\n", err)
+		os.Exit(1)
 	}
+	return filepath.Dir(exePath)
+}
 
-	lprintf("Рабочая директория: %s\n\n", dir)
-
+func ensureOutputDir(dir string) string {
 	outputDir := filepath.Join(dir, "output")
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		lprintf("Ошибка при создании директории %s: %v\n", outputDir, err)
 		os.Exit(1)
 	}
+	return outputDir
+}
 
-	files, err := os.ReadDir(dir)
+// -------------------- Сканирование файлов --------------------
+func scanFiles(dir string) (videos []VideoInfo, audios []AudioInfo) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		lprintf("Ошибка чтения директории: %v\n", err)
 		os.Exit(1)
 	}
-
-	videoFiles := make(map[string]string)
-	audioFiles := make(map[string]string)
-	videoExt := make(map[string]string)
 
 	videoExts := map[string]bool{
 		".mkv": true, ".mp4": true, ".avi": true, ".mov": true,
@@ -150,65 +187,166 @@ func main() {
 		".eac3": true, ".dts": true, ".wav": true, ".mp3": true,
 	}
 
-	for _, file := range files {
-		if file.IsDir() {
+	for _, entry := range entries {
+		if entry.IsDir() {
 			continue
 		}
-		name := file.Name()
+		name := entry.Name()
 		ext := strings.ToLower(filepath.Ext(name))
-		baseName := strings.TrimSuffix(name, ext)
+		ep := parseEpisodeNumber(name)
+		if ep == 0 {
+			continue // если номер не найден, пропускаем (можно изменить)
+		}
 		if videoExts[ext] {
-			videoFiles[baseName] = name
-			videoExt[baseName] = ext
+			videos = append(videos, VideoInfo{FileName: name, Episode: ep})
 		}
 		if audioExts[ext] {
-			audioFiles[baseName] = name
+			audios = append(audios, AudioInfo{FileName: name, Episode: ep})
+		}
+	}
+	return
+}
+
+// -------------------- Поиск пар по номеру эпизода --------------------
+func matchPairs(videos []VideoInfo, audios []AudioInfo) []Task {
+	// Карта аудио по эпизоду (если несколько, берём первое)
+	audioByEp := make(map[int]string)
+	for _, a := range audios {
+		if _, exists := audioByEp[a.Episode]; !exists {
+			audioByEp[a.Episode] = a.FileName
 		}
 	}
 
-	var matched []string
-	for baseName := range videoFiles {
-		if _, exists := audioFiles[baseName]; exists {
-			matched = append(matched, baseName)
+	var tasks []Task
+	for _, v := range videos {
+		if audioFile, ok := audioByEp[v.Episode]; ok {
+			displayName := strings.TrimSuffix(v.FileName, filepath.Ext(v.FileName))
+			ext := filepath.Ext(v.FileName) // расширение видео
+			tasks = append(tasks, Task{
+				VideoFile:   v.FileName,
+				AudioFile:   audioFile,
+				DisplayName: displayName,
+				Episode:     v.Episode,
+				OutputExt:   ext,
+			})
 		}
 	}
-	sort.Slice(matched, func(i, j int) bool {
-		return naturalLess(matched[i], matched[j])
+	// Сортируем по номеру эпизода (или по DisplayName)
+	sort.Slice(tasks, func(i, j int) bool {
+		return tasks[i].Episode < tasks[j].Episode
 	})
+	return tasks
+}
 
-	if len(matched) == 0 {
-		lprint("Не найдено пар файлов для объединения\n")
-		return
+// -------------------- Обработка одной задачи (ffmpeg) --------------------
+func processTask(task Task, dir, outputDir string, workerID int, statuses []WorkerStatus, printMu *sync.Mutex, progRe *regexp.Regexp) error {
+	videoPath := filepath.Join(dir, task.VideoFile)
+	audioPath := filepath.Join(dir, task.AudioFile)
+	outputFile := filepath.Join(outputDir, fmt.Sprintf("%s%s", task.DisplayName, task.OutputExt))
+
+	totalDur := getDuration(videoPath)
+
+	// Обновляем статус
+	printMu.Lock()
+	statuses[workerID] = WorkerStatus{
+		CurrentFile: task.DisplayName,
+		Percent:     0,
+		Active:      true,
 	}
+	printMu.Unlock()
 
-	type Task struct {
-		baseName  string
-		videoFile string
-		audioFile string
-	}
-	tasks := make(chan Task, len(matched))
-	for _, baseName := range matched {
-		tasks <- Task{baseName, videoFiles[baseName], audioFiles[baseName]}
-	}
-	close(tasks)
-
-	type WorkerStatus struct {
-		CurrentFile string
-		Percent     int
-		Active      bool
-	}
-
-	workersCount := 2
-	workerStatuses := make([]WorkerStatus, workersCount)
-	totalFiles := len(matched)
-
-	var (
-		wg          sync.WaitGroup
-		mergedCount int
-		printMu     sync.Mutex
+	cmd := exec.Command("ffmpeg",
+		"-y", "-i", videoPath, "-i", audioPath,
+		"-c", "copy",
+		"-map", "0:v", "-map", "0:s", "-map", "1:a",
+		"-map_metadata", "0",
+		"-progress", "pipe:1", "-nostats",
+		outputFile,
 	)
 
-	// Progress bar — overwrites line with \r
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		printMu.Lock()
+		statuses[workerID].Active = false
+		printMu.Unlock()
+		return fmt.Errorf("не удалось получить stdout pipe: %w", err)
+	}
+	var stderrOut bytes.Buffer
+	cmd.Stderr = &stderrOut
+
+	if err := cmd.Start(); err != nil {
+		printMu.Lock()
+		statuses[workerID].Active = false
+		printMu.Unlock()
+		return fmt.Errorf("запуск ffmpeg: %w", err)
+	}
+
+	// Читаем прогресс
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if matches := progRe.FindStringSubmatch(line); len(matches) > 1 && totalDur > 0 {
+				timeMs, _ := strconv.ParseInt(matches[1], 10, 64)
+				pct := int(float64(timeMs) / 1e6 / totalDur * 100)
+				if pct > 99 {
+					pct = 99
+				}
+				printMu.Lock()
+				if pct > statuses[workerID].Percent {
+					statuses[workerID].Percent = pct
+				}
+				printMu.Unlock()
+			}
+		}
+	}()
+
+	err = cmd.Wait()
+	// После завершения выводим stderr, если есть
+	if stderrOut.Len() > 0 {
+		// Логируем stderr в лог-файл и консоль
+		lprintf("  [ffmpeg stderr] %s\n", strings.TrimSpace(stderrOut.String()))
+	}
+
+	if err != nil {
+		printMu.Lock()
+		statuses[workerID].Active = false
+		printMu.Unlock()
+		return fmt.Errorf("ffmpeg завершился с ошибкой: %w", err)
+	}
+
+	// Успех
+	printMu.Lock()
+	statuses[workerID] = WorkerStatus{
+		CurrentFile: task.DisplayName,
+		Percent:     100,
+		Active:      false,
+	}
+	printMu.Unlock()
+	return nil
+}
+
+// -------------------- Запуск воркеров --------------------
+type WorkerStatus struct {
+	CurrentFile string
+	Percent     int
+	Active      bool
+}
+
+func startWorkers(tasks []Task, dir, outputDir string, workersCount int) int {
+	taskChan := make(chan Task, len(tasks))
+	for _, t := range tasks {
+		taskChan <- t
+	}
+	close(taskChan)
+
+	statuses := make([]WorkerStatus, workersCount)
+	totalFiles := len(tasks)
+	var wg sync.WaitGroup
+	var printMu sync.Mutex
+	var mergedCount int
+
+	// Прогресс-бар (горутина)
 	stopProgress := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(300 * time.Millisecond)
@@ -219,19 +357,19 @@ func main() {
 				printMu.Lock()
 				fmt.Print("\r")
 				completed := 0
-				for _, status := range workerStatuses {
-					if !status.Active && status.Percent >= 100 {
+				for _, st := range statuses {
+					if !st.Active && st.Percent >= 100 {
 						completed++
 					}
 				}
 				s := fmt.Sprintf("%d/%d | ", completed, totalFiles)
-				for i, status := range workerStatuses {
+				for i, st := range statuses {
 					if i > 0 {
 						s += " | "
 					}
-					if status.Active {
-						bar := createProgressBar(status.Percent, 25)
-						s += fmt.Sprintf("W%d: %s %s", i+1, bar, status.CurrentFile)
+					if st.Active {
+						bar := createProgressBar(st.Percent, 25)
+						s += fmt.Sprintf("W%d: %s %s", i+1, bar, st.CurrentFile)
 					} else {
 						s += fmt.Sprintf("W%d: idle", i+1)
 					}
@@ -250,99 +388,57 @@ func main() {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			for task := range tasks {
-				outputExt := videoExt[task.baseName]
-				if outputExt == "" {
-					outputExt = ".mkv"
-				}
-				outputFile := filepath.Join(outputDir, fmt.Sprintf("%s%s", task.baseName, outputExt))
-				videoPath := filepath.Join(dir, task.videoFile)
-				audioPath := filepath.Join(dir, task.audioFile)
-
-				totalDur := getDuration(videoPath)
-
-				printMu.Lock()
-				workerStatuses[workerID] = WorkerStatus{
-					CurrentFile: task.baseName,
-					Percent:     0,
-					Active:      true,
-				}
-				printMu.Unlock()
-
-				cmd := exec.Command("ffmpeg",
-					"-y", "-i", videoPath, "-i", audioPath,
-					"-c", "copy",
-					"-map", "0:v", "-map", "0:s", "-map", "1:a",
-					"-map_metadata", "0",
-					"-progress", "pipe:1", "-nostats",
-					outputFile,
-				)
-
-				stdout, err := cmd.StdoutPipe()
+			for task := range taskChan {
+				err := processTask(task, dir, outputDir, workerID, statuses, &printMu, progRe)
 				if err != nil {
+					// Логируем ошибку через lprintf (попадает и в консоль, и в лог)
+					lprintf("\n❌ Ошибка при обработке %s: %v\n", task.DisplayName, err)
+				} else {
+					lprintf("\n✅ Завершено: %s\n", task.DisplayName)
 					printMu.Lock()
-					workerStatuses[workerID].Active = false
+					mergedCount++
 					printMu.Unlock()
-					continue
 				}
-				var stderrOut bytes.Buffer
-				cmd.Stderr = &stderrOut
-
-				if err := cmd.Start(); err != nil {
-					printMu.Lock()
-					workerStatuses[workerID].Active = false
-					printMu.Unlock()
-					continue
-				}
-
-				go func() {
-					scanner := bufio.NewScanner(stdout)
-					for scanner.Scan() {
-						line := scanner.Text()
-						if matches := progRe.FindStringSubmatch(line); len(matches) > 1 && totalDur > 0 {
-							timeMs, _ := strconv.ParseInt(matches[1], 10, 64)
-							pct := int(float64(timeMs) / 1e6 / totalDur * 100)
-							if pct > 99 {
-								pct = 99
-							}
-							printMu.Lock()
-							if pct > workerStatuses[workerID].Percent {
-								workerStatuses[workerID].Percent = pct
-							}
-							printMu.Unlock()
-						}
-					}
-				}()
-
-				if err := cmd.Wait(); err != nil {
-					fmt.Printf("\n❌ Ошибка: %s — %v\n", task.baseName, err)
-					if stderrOut.Len() > 0 {
-						lines := strings.Split(strings.TrimSpace(stderrOut.String()), "\n")
-						if lastLine := lines[len(lines)-1]; lastLine != "" {
-							fmt.Printf("   stderr: %s\n", lastLine)
-						}
-					}
-					printMu.Lock()
-					workerStatuses[workerID].Active = false
-					printMu.Unlock()
-					continue
-				}
-
-				fmt.Printf("\n✅ Завершено: %s\n", task.baseName)
-				printMu.Lock()
-				workerStatuses[workerID] = WorkerStatus{
-					CurrentFile: task.baseName,
-					Percent:     100,
-					Active:      false,
-				}
-				mergedCount++
-				printMu.Unlock()
 			}
 		}(w)
 	}
 
 	wg.Wait()
 	close(stopProgress)
+	return mergedCount
+}
 
-	fmt.Printf("\n✅ Всего объединено файлов: %d из %d\n", mergedCount, totalFiles)
+// -------------------- main --------------------
+func main() {
+	dir := getWorkingDirectory()
+	setupLog(dir)
+	if logFile != nil {
+		defer logFile.Close()
+	}
+	lprintf("Рабочая директория: %s\n\n", dir)
+
+	outputDir := ensureOutputDir(dir)
+
+	videos, audios := scanFiles(dir)
+	if len(videos) == 0 {
+		lprint("Видеофайлы не найдены.\n")
+		return
+	}
+	if len(audios) == 0 {
+		lprint("Аудиофайлы не найдены.\n")
+		return
+	}
+
+	tasks := matchPairs(videos, audios)
+	if len(tasks) == 0 {
+		lprint("Не найдено пар файлов для объединения (по номеру эпизода).\n")
+		return
+	}
+
+	lprintf("Найдено %d пар для объединения. Запускаем обработку...\n\n", len(tasks))
+
+	workersCount := 2
+	merged := startWorkers(tasks, dir, outputDir, workersCount)
+
+	fmt.Printf("\n✅ Всего объединено файлов: %d из %d\n", merged, len(tasks))
 }

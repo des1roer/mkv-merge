@@ -240,7 +240,16 @@ func getTracks(videoPath string) ([]MkvTrack, error) {
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		// Выводим stderr в лог
+		if stderr.Len() > 0 {
+			elprint(stderr.String())
+		}
 		return nil, fmt.Errorf("mkvmerge ошибка: %v, stderr: %s", err, stderr.String())
+	}
+
+	// Если есть предупреждения в stderr – тоже логируем
+	if stderr.Len() > 0 {
+		elprint(stderr.String())
 	}
 
 	var data MkvIdentifyOutput
@@ -261,10 +270,23 @@ func extractTrack(videoPath string, trackID int, outPath string) error {
 		videoPath,
 		fmt.Sprintf("%d:%s", trackID, outPath),
 	)
-	var stderr bytes.Buffer
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	cmd.Stdout = os.Stdout // или можно подавить
-	if err := cmd.Run(); err != nil {
+
+	err := cmd.Run()
+
+	// Весь вывод команды пишем в лог (и консоль) через единую функцию
+	if stdout.Len() > 0 {
+		elprint(stdout.String())
+	}
+	if stderr.Len() > 0 {
+		elprint(stderr.String())
+	}
+
+	if err != nil {
+		// Ошибка тоже логируется через elprintf (но её уже вызовут выше)
+		// Здесь возвращаем ошибку с контекстом, но она уже будет выведена в processVideo
 		return fmt.Errorf("mkvextract ошибка: %v, stderr: %s", err, stderr.String())
 	}
 	return nil
