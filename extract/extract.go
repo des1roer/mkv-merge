@@ -159,18 +159,22 @@ func isVideoFile(name string) bool {
 
 // parseEpisodeNumber извлекает номер эпизода из имени файла
 func parseEpisodeNumber(filename string) int {
+	// Убираем расширение
 	base := strings.TrimSuffix(filename, filepath.Ext(filename))
 	patterns := []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bep(?:isode)?[\s_.\-]*(\d+)`),
 		regexp.MustCompile(`(?i)\bS\d+E(\d+)`),
 		regexp.MustCompile(`(?i)\bсерия[\s_.\-]*(\d+)`),
-		regexp.MustCompile(`(?i)\b[\s_.\-]*(\d+)$`),
+		// Добавляем поиск числа после дефиса или пробела, перед скобкой
+		regexp.MustCompile(`[-–]\s*(\d+)\s*\[`),
+		// Ищем число в конце перед расширением (уже не нужно, т.к. расширение удалено)
+		regexp.MustCompile(`\b(\d{2})\b`), // осторожно, может найти лишнее
 	}
 	for _, re := range patterns {
 		match := re.FindStringSubmatch(base)
 		if len(match) > 1 {
 			num, _ := strconv.Atoi(match[1])
-			if num > 0 {
+			if num > 0 && num < 100 { // ограничим, чтобы не брать большие числа
 				return num
 			}
 		}
@@ -180,45 +184,40 @@ func parseEpisodeNumber(filename string) int {
 
 // processVideo – извлечение русской аудиодорожки из одного файла
 func processVideo(videoPath, outputDir string) error {
-	// Получаем список всех дорожек
 	tracks, err := getTracks(videoPath)
 	if err != nil {
 		return fmt.Errorf("не удалось прочитать дорожки: %w", err)
 	}
 
-	elprintf("  Найдено треков: %d\n", len(tracks))
-	for i, t := range tracks {
-		elprintf("    [%d] type=%s id=%d codec=%s lang=%s codec_id=%s\n",
-			i, t.Type, t.ID, t.Codec, t.Properties.Language, t.Properties.CodecID)
-	}
-
-	// Ищем русскую аудиодорожку
-	var rusTrack *MkvTrack
+	// Ищем все русские аудиодорожки (можно взять первую)
+	var rusTracks []MkvTrack
 	for _, track := range tracks {
-		if track.Type == "audio" {
-			lang := track.Properties.Language
-			if lang == "rus" || lang == "ru" {
-				rusTrack = &track
-				break
-			}
+		if track.Type == "audio" && (track.Properties.Language == "rus" || track.Properties.Language == "ru") {
+			rusTracks = append(rusTracks, track)
 		}
 	}
-	if rusTrack == nil {
+	if len(rusTracks) == 0 {
 		return fmt.Errorf("русская аудиодорожка не найдена")
 	}
 
-	// Определяем расширение выходного файла по кодекам
-	ext := getExtensionForCodec(rusTrack.Codec, rusTrack.Properties.CodecID)
-	if ext == "" {
-		ext = ".mka" // на всякий случай
-	}
+	// Берём первую (можно изменить логику)
+	rusTrack := rusTracks[0]
 
-	folderName := filepath.Base(filepath.Dir(videoPath))
-	epNum := parseEpisodeNumber(filepath.Base(videoPath))
-	outName := fmt.Sprintf("%s_%02d%s", folderName, epNum, ext)
+	// Расширение: для безопасности всегда .mka
+	ext := ".mka"
+
+	// Имя файла: используем базовое имя видео без расширения
+	baseName := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
+	// Можно добавить номер эпизода, если удалось извлечь
+	epNum := parseEpisodeNumber(baseName)
+	var outName string
+	if epNum > 0 {
+		outName = fmt.Sprintf("%s_%02d%s", baseName, epNum, ext)
+	} else {
+		outName = baseName + "_rus" + ext
+	}
 	outPath := filepath.Join(outputDir, outName)
 
-	// Извлекаем дорожку
 	if err := extractTrack(videoPath, rusTrack.ID, outPath); err != nil {
 		return fmt.Errorf("ошибка извлечения: %w", err)
 	}
@@ -262,28 +261,26 @@ func extractTrack(videoPath string, trackID int, outPath string) error {
 		videoPath,
 		fmt.Sprintf("%d:%s", trackID, outPath),
 	)
-	// Перенаправляем stderr, чтобы видеть возможные ошибки
-	cmd.Stderr = os.Stderr
-	cmd.Stdout = os.Stdout
-	return cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = os.Stdout // или можно подавить
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("mkvextract ошибка: %v, stderr: %s", err, stderr.String())
+	}
+	return nil
 }
 
 // getExtensionForCodec – определяет расширение по кодекам
 func getExtensionForCodec(codec, codecID string) string {
 	switch {
-	case strings.Contains(codecID, "A_AAC") || strings.Contains(codec, "AAC"):
-		return ".aac"
-	case strings.Contains(codecID, "A_EAC3") || strings.Contains(codec, "E-AC-3"):
-		return ".eac3"
-	case strings.Contains(codecID, "A_AC3") || strings.Contains(codec, "AC3"):
-		return ".ac3"
-	case strings.Contains(codecID, "A_DTS"):
-		return ".dts"
 	case strings.Contains(codecID, "A_FLAC"):
 		return ".flac"
-	case strings.Contains(codecID, "A_PCM"):
-		return ".pcm"
+	case strings.Contains(codecID, "A_DTS"):
+		return ".dts"
+	case strings.Contains(codecID, "A_TRUEHD"):
+		return ".thd" // или .mka
 	default:
+		// Для AAC, AC3, EAC3 и всего остального используем .mka
 		return ".mka"
 	}
 }
