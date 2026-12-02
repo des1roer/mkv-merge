@@ -258,7 +258,7 @@ func processTask(task Task, dir, outputDir string, workerID int, statuses []Work
 	cmd := exec.Command("ffmpeg",
 		"-y", "-i", videoPath, "-i", audioPath,
 		"-c", "copy",
-		"-map", "0:v", "-map", "0:s", "-map", "1:a",
+		"-map", "0:v", "-map", "0:s?", "-map", "1:a",
 		"-map_metadata", "0",
 		"-progress", "pipe:1", "-nostats",
 		outputFile,
